@@ -1,0 +1,66 @@
+name: Build Vector for FreeBSD
+
+on:
+  workflow_dispatch:
+    inputs:
+      vector_ref:
+        description: "Vector tag or commit (e.g. v0.52.0)"
+        required: true
+      freebsd_release:
+        description: "FreeBSD VM release"
+        default: "15.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout Vector
+        uses: actions/checkout@v4
+        with:
+          repository: vectordotdev/vector
+          ref: ${{ inputs.vector_ref }}
+          path: vector
+
+      - name: Apply FreeBSD patches
+        working-directory: vector
+        run: |
+          for p in ../patches/*.patch; do
+            git apply --3way "$p"
+          done
+
+      - name: Build in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: ${{ inputs.freebsd_release }}
+          usesh: true
+          mem: 14336
+          prepare: |
+            pkg install -y curl git cmake gmake perl5 protobuf pkgconf llvm
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          run: |
+            . "$HOME/.cargo/env"
+            cd vector
+            export CARGO_NET_GIT_FETCH_WITH_CLI=true
+            export CARGO_PROFILE_RELEASE_LTO=thin
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            cargo build --release --no-default-features --features target-base
+            ./target/release/vector --version
+            tar -czf ../vector-${{ inputs.vector_ref }}-x86_64-unknown-freebsd.tar.gz \
+              -C target/release vector
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vector-freebsd
+          path: vector-*-x86_64-unknown-freebsd.tar.gz
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.vector_ref }}-freebsd
+          files: vector-*-x86_64-unknown-freebsd.tar.gz
