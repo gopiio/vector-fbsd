@@ -1,0 +1,144 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index abf59b193..540b95539 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -512,14 +512,16 @@ warp = { version = "0.4.3", default-features = false }
+ zstd.workspace = true
+ arr_macro = { version = "0.2.1" }
+
+-# depending on fork for bumped nix dependency
+-# https://github.com/heim-rs/heim/pull/360
+-heim = { git = "https://github.com/vectordotdev/heim.git", branch = "update-deps", default-features = false, features = ["disk"] }
+-
+ # make sure to update the external docs when the Lua version changes
+ mlua = { workspace = true, features = ["macros"], optional = true }
+ sysinfo = "0.38.4"
+
++# `heim` only supports Linux, macOS and Windows; it fails to compile elsewhere (e.g. FreeBSD).
++[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
++# depending on fork for bumped nix dependency
++# https://github.com/heim-rs/heim/pull/360
++heim = { git = "https://github.com/vectordotdev/heim.git", branch = "update-deps", default-features = false, features = ["disk"] }
++
+ [target.'cfg(windows)'.dependencies]
+ windows-service = "0.8.0"
+ windows = { version = "0.58", features = ["Win32_System_EventLog", "Win32_Foundation", "Win32_System_Com", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_Storage_FileSystem"], optional = true }
+@@ -650,6 +652,7 @@ target-arm-unknown-linux-gnueabi =      ["target-base", "tikv-jemallocator"]
+ target-arm-unknown-linux-musleabi =     ["target-base"]
+ target-x86_64-unknown-linux-gnu =       ["target-base", "tikv-jemallocator", "vendored"]
+ target-x86_64-unknown-linux-musl =      ["target-base", "tikv-jemallocator"]
++target-x86_64-unknown-freebsd =         ["target-base"]
+ # Apple targets opt into `gssapi` (dynamic linkage to system libsasl2 + Apple's
+ # GSS framework). The `gssapi-vendored` path does not currently link on
+ # macOS arm64 (unresolved gss_* symbols).
+diff --git a/src/config/validation.rs b/src/config/validation.rs
+index 8fdb35e7a..0bf9b6091 100644
+--- a/src/config/validation.rs
++++ b/src/config/validation.rs
+@@ -1,7 +1,5 @@
+ use std::{collections::HashMap, path::PathBuf};
+
+-use futures_util::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, stream};
+-use heim::{disk::Partition, units::information::byte};
+ use indexmap::IndexMap;
+ use vector_lib::{buffers::config::DiskUsage, internal_event::DEFAULT_OUTPUT};
+
+@@ -294,13 +292,7 @@ pub(super) async fn check_buffer_preconditions(config: &Config) -> Result<(), Ve
+     // Now query all the mountpoints on the system, and get their total capacity. We also have to
+     // sort the mountpoints from longest to shortest so we can find the longest prefix match for
+     // each buffer data directory by simply iterating from beginning to end.
+-    let mountpoints = heim::disk::partitions()
+-        .and_then(|stream| stream.try_collect::<Vec<_>>().and_then(process_partitions))
+-        .or_else(|_| {
+-            heim::disk::partitions_physical()
+-                .and_then(|stream| stream.try_collect::<Vec<_>>().and_then(process_partitions))
+-        })
+-        .await;
++    let mountpoints = mountpoint_capacities().await;
+
+     let mountpoints = match mountpoints {
+         Ok(mut mountpoints) => {
+@@ -382,7 +374,38 @@ Reduce the `max_size` of the buffers to fit within the total capacity of the mou
+     }
+ }
+
+-async fn process_partitions(partitions: Vec<Partition>) -> heim::Result<IndexMap<PathBuf, u64>> {
++/// Returns the total capacity in bytes of each mountpoint on the system.
++#[cfg(any(target_os = "linux", target_os = "macos", windows))]
++async fn mountpoint_capacities() -> Result<IndexMap<PathBuf, u64>, String> {
++    use futures_util::{FutureExt, TryFutureExt, TryStreamExt};
++
++    heim::disk::partitions()
++        .and_then(|stream| stream.try_collect::<Vec<_>>().and_then(process_partitions))
++        .or_else(|_| {
++            heim::disk::partitions_physical()
++                .and_then(|stream| stream.try_collect::<Vec<_>>().and_then(process_partitions))
++        })
++        .await
++        .map_err(|e| e.to_string())
++}
++
++/// `heim` does not support this platform, so fall back to `sysinfo`.
++#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
++#[allow(clippy::unused_async)]
++async fn mountpoint_capacities() -> Result<IndexMap<PathBuf, u64>, String> {
++    Ok(sysinfo::Disks::new_with_refreshed_list()
++        .iter()
++        .map(|disk| (disk.mount_point().to_path_buf(), disk.total_space()))
++        .collect())
++}
++
++#[cfg(any(target_os = "linux", target_os = "macos", windows))]
++async fn process_partitions(
++    partitions: Vec<heim::disk::Partition>,
++) -> heim::Result<IndexMap<PathBuf, u64>> {
++    use futures_util::{StreamExt, TryStreamExt, stream};
++    use heim::units::information::byte;
++
+     stream::iter(partitions)
+         .map(Ok)
+         .and_then(|partition| {
+diff --git a/src/internal_events/mod.rs b/src/internal_events/mod.rs
+index 6044c6e00..d24d765b3 100644
+--- a/src/internal_events/mod.rs
++++ b/src/internal_events/mod.rs
+@@ -71,7 +71,10 @@ mod gcp_pubsub;
+ #[cfg(any(feature = "sources-vector", feature = "sources-opentelemetry"))]
+ mod grpc;
+ mod heartbeat;
+-#[cfg(feature = "sources-host_metrics")]
++#[cfg(all(
++    feature = "sources-host_metrics",
++    any(target_os = "linux", target_os = "macos", windows)
++))]
+ mod host_metrics;
+ mod http;
+ pub mod http_client;
+@@ -234,7 +237,10 @@ pub(crate) use self::fluent::*;
+ pub(crate) use self::gcp_pubsub::*;
+ #[cfg(any(feature = "sources-vector", feature = "sources-opentelemetry"))]
+ pub(crate) use self::grpc::*;
+-#[cfg(feature = "sources-host_metrics")]
++#[cfg(all(
++    feature = "sources-host_metrics",
++    any(target_os = "linux", target_os = "macos", windows)
++))]
+ pub(crate) use self::host_metrics::*;
+ #[cfg(feature = "sources-utils-http-client")]
+ pub(crate) use self::http_client_source::*;
+diff --git a/src/sources/mod.rs b/src/sources/mod.rs
+index eff129a8b..30f03cb96 100644
+--- a/src/sources/mod.rs
++++ b/src/sources/mod.rs
+@@ -40,7 +40,10 @@ pub mod fluent;
+ pub mod gcp_pubsub;
+ #[cfg(feature = "sources-heroku_logs")]
+ pub mod heroku_logs;
+-#[cfg(feature = "sources-host_metrics")]
++#[cfg(all(
++    feature = "sources-host_metrics",
++    any(target_os = "linux", target_os = "macos", windows)
++))]
+ pub mod host_metrics;
+ #[cfg(feature = "sources-http_client")]
+ pub mod http_client;
